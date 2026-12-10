@@ -7,15 +7,19 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"log"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 
-	_ "image/jpeg"
+	"image/jpeg"
 
 	"github.com/ebitengine/purego"
 	_ "golang.org/x/image/bmp"
+	"golang.org/x/image/draw"
 )
 
 type EmbeddingResult struct {
@@ -34,9 +38,9 @@ type detectResponse struct {
 }
 
 type Engine struct {
-	mu sync.Mutex
-
+	mu  sync.Mutex
 	ctx uintptr
+	lib uintptr
 
 	abiVersion func() int32
 	load       func(string) uintptr
@@ -46,8 +50,13 @@ type Engine struct {
 	freeVec    func(uintptr)
 
 	embedRGB    func(uintptr, *byte, int32, int32, *uintptr, *int32) int32
-	detectJSON  func(uintptr, string) uintptr
-	analyzeJSON func(uintptr, string) uintptr
+	embedRGBBox func(uintptr, *byte, int32, int32, float32, float32, float32, float32, *uintptr, *int32) int32
+	embedRGBKps func(uintptr, *byte, int32, int32, *float32, *uintptr, *int32) int32
+	// embedBoxTried: facedetect_capi_embed_rgb_box регистрируется лениво
+	// (старые .so без него — RegisterLibFunc упал бы при старте).
+	embedBoxTried bool
+	detectJSON    func(uintptr, string) uintptr
+	analyzeJSON   func(uintptr, string) uintptr
 }
 
 const minEmbedSide = 192
@@ -65,7 +74,7 @@ func Load(libPath, modelPath string) (*Engine, error) {
 		return nil, fmt.Errorf("dlopen %s: %w", libPath, err)
 	}
 
-	e := &Engine{}
+	e := &Engine{lib: lib}
 
 	purego.RegisterLibFunc(&e.abiVersion, lib, "facedetect_capi_abi_version")
 	purego.RegisterLibFunc(&e.load, lib, "facedetect_capi_load")
@@ -128,22 +137,91 @@ func (e *Engine) EmbeddingsWithPreview(data []byte) ([]EmbeddingResult, error) {
 		return nil, err
 	}
 	if len(dets) == 0 {
+		log.Printf("engine: 0 faces detected (image %d bytes)", len(data))
 		return []EmbeddingResult{}, nil
 	}
+	log.Printf("engine: %d face(s) detected", len(dets))
 
 	out := make([]EmbeddingResult, 0, len(dets))
-	for _, det := range dets {
-		crop, err := cropFace(img, det)
+	// Запасной RGB всего кадра для embed_box (координаты det.Box — в системе
+	// целого кадра; пересчёт в систему кропа с паддингом/апскейлом сложен, а
+	// warp в C++ берёт пиксели только вокруг бокса).
+	var fullRGB []byte
+	var fullW, fullH int
+	if !e.embedBoxTried {
+		e.embedBoxTried = true
+		e.registerEmbedBox()
+		e.registerEmbedKps()
+	}
+	for i, det := range dets {
+		crop, err := cropFace(img, det, 0.35)
 		if err != nil {
+			log.Printf("engine: face %d/%d dropped at crop: %v (box=%v score=%.3f)",
+				i+1, len(dets), err, det.Box, det.Score)
 			continue
 		}
 		rgb := imageToRGB(crop)
 		embedding, err := e.embedRGBLocked(rgb, crop.Bounds().Dx(), crop.Bounds().Dy())
 		if err != nil {
-			continue
+			// Внутренний детектор .so отклонил кроп (маленькое лицо / профиль),
+			// хотя внешний детект лицо нашёл. Fallback'и — без повторного детекта:
+			//  1) embed_kps — warp по реальным landmark'ам внешнего детекта;
+			//  2) embed_box — warp по стандартному шаблону bbox (нет landmark'ов);
+			//  3) чистый box-кроп без паддинга через обычный embed.
+			// Координаты бокса/landmark'ов — в системе целого (ROI+upscale) кадра,
+			// поэтому fallback'и 1-2 гоняют весь кадр: warp в C++ берёт пиксели
+			// только вокруг лица.
+			if fullRGB == nil {
+				b := img.Bounds()
+				fullW, fullH = b.Dx(), b.Dy()
+				fullRGB = imageToRGB(img)
+			}
+			var kps [10]float32
+			for j := 0; j < 5; j++ {
+				kps[2*j] = det.Landmarks[j][0]
+				kps[2*j+1] = det.Landmarks[j][1]
+			}
+			var fallbackEmb []float32
+			var fallbackErr error
+			var usedFallback string
+			if hasLandmarks(kps) {
+				fallbackEmb, fallbackErr = e.embedRGBKpsLocked(fullRGB, fullW, fullH, kps)
+				usedFallback = "embed_kps"
+			}
+			if fallbackEmb == nil {
+				embBox, errBox := e.embedRGBBoxLocked(fullRGB, fullW, fullH, det.Box)
+				if errBox == nil {
+					fallbackEmb, usedFallback = embBox, "embed_box"
+				} else if fallbackErr == nil {
+					fallbackErr = errBox
+				}
+			}
+			if fallbackEmb != nil {
+				log.Printf("engine: face %d/%d: embed failed (%v) — %s OK (box=%v)",
+					i+1, len(dets), err, usedFallback, det.Box)
+				embedding = fallbackEmb
+				// превью остаётся паддингованный кроп
+			} else if raw := cropFaceNoPad(img, det); raw != nil {
+				rrgb := imageToRGB(raw)
+				emb3, err3 := e.embedRGBLocked(rrgb, raw.Bounds().Dx(), raw.Bounds().Dy())
+				if err3 == nil {
+					log.Printf("engine: face %d/%d: embed failed (%v), embed_kps/box: %v — raw box crop OK",
+						i+1, len(dets), err, fallbackErr)
+					crop, rgb, embedding = raw, rrgb, emb3
+				} else {
+					log.Printf("engine: face %d/%d dropped at embed: %v (kps/box: %v, raw: %v) (box=%v score=%.3f)",
+						i+1, len(dets), err, fallbackErr, err3, det.Box, det.Score)
+					continue
+				}
+			} else {
+				log.Printf("engine: face %d/%d dropped at embed: %v (kps/box: %v) (box=%v score=%.3f)",
+					i+1, len(dets), err, fallbackErr, det.Box, det.Score)
+				continue
+			}
 		}
 		preview, err := encodePreview(crop)
 		if err != nil {
+			log.Printf("engine: face %d/%d dropped at preview: %v", i+1, len(dets), err)
 			continue
 		}
 		out = append(out, EmbeddingResult{Embedding: embedding, Preview: preview})
@@ -239,6 +317,107 @@ func (e *Engine) embedRGBLocked(rgb []byte, width, height int) ([]float32, error
 	return out, nil
 }
 
+// embedRGBBoxLocked — эмбеддинг по явному боксу лица без внутреннего
+// повторного детекта (fallback для кропов, которые внутренний детектор
+// отклоняет: маленькие лица, большие профили). Требует
+// facedetect_capi_embed_rgb_box в .so; при его отсутствии — ошибка.
+// registerEmbedBox — ленивая регистрация facedetect_capi_embed_rgb_box:
+// в старых .so символа нет, RegisterLibFunc упал бы при старте.
+func (e *Engine) registerEmbedBox() {
+	defer func() {
+		if r := recover(); r != nil {
+			e.embedRGBBox = nil
+		}
+	}()
+	purego.RegisterLibFunc(&e.embedRGBBox, e.lib, "facedetect_capi_embed_rgb_box")
+}
+
+// registerEmbedKps — то же для facedetect_capi_embed_rgb_kps.
+func (e *Engine) registerEmbedKps() {
+	defer func() {
+		if r := recover(); r != nil {
+			e.embedRGBKps = nil
+		}
+	}()
+	purego.RegisterLibFunc(&e.embedRGBKps, e.lib, "facedetect_capi_embed_rgb_kps")
+}
+
+func (e *Engine) embedRGBBoxLocked(rgb []byte, width, height int, box [4]float32) ([]float32, error) {
+	if len(rgb) == 0 {
+		return nil, errors.New("empty RGB image")
+	}
+	if e.embedRGBBox == nil {
+		return nil, errors.New("embed_box unavailable in this libfacedetect")
+	}
+	var vec uintptr
+	var dim int32
+
+	rc := e.embedRGBBox(
+		e.ctx,
+		&rgb[0],
+		int32(width),
+		int32(height),
+		box[0],
+		box[1],
+		box[2],
+		box[3],
+		&vec,
+		&dim,
+	)
+	if rc != 0 || vec == 0 || dim <= 0 {
+		return nil, e.cError("embed_box")
+	}
+	defer e.freeVec(vec)
+
+	src := unsafe.Slice((*float32)(unsafe.Pointer(vec)), int(dim))
+	out := make([]float32, int(dim))
+	copy(out, src)
+	return out, nil
+}
+
+// embedRGBKpsLocked — эмбеддинг по реальным 5 точкам лица (из внешнего
+// детекта) без повторного детекта. Точнее embed_box на профилях: warp
+// строится по фактическим глазам/носу, а не шаблону.
+func (e *Engine) embedRGBKpsLocked(rgb []byte, width, height int, kps [10]float32) ([]float32, error) {
+	if len(rgb) == 0 {
+		return nil, errors.New("empty RGB image")
+	}
+	if e.embedRGBKps == nil {
+		return nil, errors.New("embed_kps unavailable in this libfacedetect")
+	}
+	var vec uintptr
+	var dim int32
+
+	rc := e.embedRGBKps(
+		e.ctx,
+		&rgb[0],
+		int32(width),
+		int32(height),
+		&kps[0],
+		&vec,
+		&dim,
+	)
+	if rc != 0 || vec == 0 || dim <= 0 {
+		return nil, e.cError("embed_kps")
+	}
+	defer e.freeVec(vec)
+
+	src := unsafe.Slice((*float32)(unsafe.Pointer(vec)), int(dim))
+	out := make([]float32, int(dim))
+	copy(out, src)
+	return out, nil
+}
+
+// hasLandmarks — не все ли kps нулевые (старые/пустые JSON-детекты).
+func hasLandmarks(kps [10]float32) bool {
+	for _, v := range kps {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) cError(op string) error {
 	msg := ""
 	if e.ctx != 0 {
@@ -255,7 +434,24 @@ func decodeImage(data []byte) (image.Image, error) {
 	return img, err
 }
 
-func cropFace(img image.Image, d Detection) (image.Image, error) {
+// cropFace — вырезает область лица по боксу детектора с паддингом pad
+// (доля от размера бокса, 0.35 — историческое значение) и увеличивает
+// результат до minEmbedSide.
+func cropFace(img image.Image, d Detection, pad float64) (image.Image, error) {
+	return cropBox(img, d, pad, true)
+}
+
+// cropFaceNoPad — то же самое, но без паддинга (fallback для кропа,
+// упавшего на эмбеддинге).
+func cropFaceNoPad(img image.Image, d Detection) image.Image {
+	crop, err := cropBox(img, d, 0, true)
+	if err != nil {
+		return nil
+	}
+	return crop
+}
+
+func cropBox(img image.Image, d Detection, pad float64, upscale bool) (image.Image, error) {
 	b := img.Bounds()
 
 	x1 := int(math.Floor(float64(d.Box[0])))
@@ -269,8 +465,8 @@ func cropFace(img image.Image, d Detection) (image.Image, error) {
 		return nil, errors.New("invalid face box")
 	}
 
-	padX := int(float64(w) * 0.35)
-	padY := int(float64(h) * 0.35)
+	padX := int(float64(w) * pad)
+	padY := int(float64(h) * pad)
 
 	x1 -= padX
 	y1 -= padY
@@ -302,7 +498,10 @@ func cropFace(img image.Image, d Detection) (image.Image, error) {
 			dst.Set(x, y, img.At(x+x1, y+y1))
 		}
 	}
-	return upscaleToMin(dst, minEmbedSide), nil
+	if upscale {
+		return upscaleToMin(dst, minEmbedSide), nil
+	}
+	return dst, nil
 }
 
 // upscaleToMin scales img up so both sides are at least minSide, preserving
@@ -387,6 +586,183 @@ func max(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// ---------------------------------------------------------------------------
+// ROI — необязательная область интереса для /identify и /analyze (фича форка).
+// Нормализованные координаты (0..1): roi=x,y,w,h. Если параметр не задан,
+// поведение полностью совпадает с оригинальным сервисом (весь кадр).
+// ---------------------------------------------------------------------------
+
+type ROI struct {
+	X, Y, W, H float64
+}
+
+// ParseROI разбирает "x,y,w,h" (нормализованные значения 0..1).
+func ParseROI(s string) (*ROI, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != 4 {
+		return nil, errors.New("roi format: x,y,w,h")
+	}
+	vals := make([]float64, 4)
+	for i, p := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid roi value: %q", p)
+		}
+		vals[i] = v
+	}
+	r := ROI{X: vals[0], Y: vals[1], W: vals[2], H: vals[3]}
+	if r.W <= 0 || r.H <= 0 {
+		return nil, errors.New("roi width and height must be > 0")
+	}
+	if r.X < 0 || r.Y < 0 || r.X+r.W > 1.0001 || r.Y+r.H > 1.0001 {
+		return nil, errors.New("roi outside image bounds")
+	}
+	return &r, nil
+}
+
+// cropROIImage вырезает ROI (со срезкой по границам кадра), возвращает кроп
+// и пиксельный смещение левого верхнего угла кропа относительно исходного.
+func cropROIImage(img image.Image, roi ROI) (image.Image, [2]int, error) {
+	b := img.Bounds()
+	W, H := b.Dx(), b.Dy()
+
+	x1 := b.Min.X + int(math.Round(roi.X*float64(W)))
+	y1 := b.Min.Y + int(math.Round(roi.Y*float64(H)))
+	x2 := b.Min.X + int(math.Round((roi.X + roi.W)*float64(W)))
+	y2 := b.Min.Y + int(math.Round((roi.Y + roi.H)*float64(H)))
+
+	if x1 < b.Min.X {
+		x1 = b.Min.X
+	}
+	if y1 < b.Min.Y {
+		y1 = b.Min.Y
+	}
+	if x2 > b.Max.X {
+		x2 = b.Max.X
+	}
+	if y2 > b.Max.Y {
+		y2 = b.Max.Y
+	}
+
+	if x2-x1 < 32 || y2-y1 < 32 {
+		return nil, [2]int{}, errors.New("roi too small (min side 32 px)")
+	}
+
+	// Быстрый путь: прямое копирование строк (JPEG/PNG декодируются в *image.RGBA)
+	if src, ok := img.(*image.RGBA); ok {
+		dst := image.NewRGBA(image.Rect(0, 0, x2-x1, y2-y1))
+		rowLen := (x2 - x1) * 4
+		for y := 0; y < y2-y1; y++ {
+			copy(dst.Pix[y*dst.Stride:y*dst.Stride+rowLen],
+				src.Pix[(y1+y)*src.Stride+x1*4:(y1+y)*src.Stride+x2*4])
+		}
+		return dst, [2]int{x1 - b.Min.X, y1 - b.Min.Y}, nil
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, x2-x1, y2-y1))
+	for y := 0; y < y2-y1; y++ {
+		for x := 0; x < x2-x1; x++ {
+			dst.Set(x, y, img.At(x+x1, y+y1))
+		}
+	}
+	return dst, [2]int{x1 - b.Min.X, y1 - b.Min.Y}, nil
+}
+
+// encodeJPEG — JPEG-кодирование (C-детектор работает с файлом изображения).
+func encodeJPEG(img image.Image, quality int) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// upscaleImage увеличивает картинку в scale раз (Catmull-Rom).
+// Нужен, когда лицо в кадре меньше минимального размера детектора:
+// простой кроп (ROI) пиксели не добавляет, а апскейл делает лицо крупнее.
+func upscaleImage(img image.Image, scale int) image.Image {
+	b := img.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, b.Dx()*scale, b.Dy()*scale))
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Over, nil)
+	return dst
+}
+
+// prepareCrop — декодирует картинку, вырезает ROI, при scale > 1 увеличивает
+// кроп в scale раз; возвращает JPEG-байты и пиксельное смещение кропа
+// в исходном кадре.
+func (e *Engine) prepareCrop(data []byte, roi ROI, scale int) ([]byte, [2]int, error) {
+	img, err := decodeImage(data)
+	if err != nil {
+		return nil, [2]int{}, fmt.Errorf("invalid image: %w", err)
+	}
+	crop, offset, err := cropROIImage(img, roi)
+	if err != nil {
+		return nil, [2]int{}, err
+	}
+	if scale > 1 {
+		crop = upscaleImage(crop, scale)
+	}
+	jpegBytes, err := encodeJPEG(crop, 95)
+	if err != nil {
+		return nil, [2]int{}, err
+	}
+	return jpegBytes, offset, nil
+}
+
+// EmbeddingsROI — эмбеддинги всех лиц, но только в области roi.
+// scale > 1 — апскейл кропа перед детекцией (см. upscaleImage).
+// roi == nil и scale == 1 — исходное поведение Embeddings.
+func (e *Engine) EmbeddingsROI(data []byte, roi *ROI, scale int) ([][]float32, error) {
+	if roi == nil && scale <= 1 {
+		return e.Embeddings(data)
+	}
+	if roi == nil {
+		full := ROI{X: 0, Y: 0, W: 1, H: 1}
+		roi = &full
+	}
+	cropped, _, err := e.prepareCrop(data, *roi, scale)
+	if err != nil {
+		return nil, err
+	}
+	return e.Embeddings(cropped)
+}
+
+// AnalyzeROI — как Analyze, но только по области roi; scale > 1 — апскейл.
+// roi == nil и scale == 1 — исходное поведение Analyze. Координаты "box" в
+// ответе всегда возвращаются в системе координат исходного (необрезанного,
+// неувеличенного) кадра.
+func (e *Engine) AnalyzeROI(data []byte, roi *ROI, scale int) ([]map[string]any, error) {
+	if roi == nil && scale <= 1 {
+		return e.Analyze(data)
+	}
+	if roi == nil {
+		full := ROI{X: 0, Y: 0, W: 1, H: 1}
+		roi = &full
+	}
+	cropped, offset, err := e.prepareCrop(data, *roi, scale)
+	if err != nil {
+		return nil, err
+	}
+	faces, err := e.Analyze(cropped)
+	if err != nil {
+		return nil, err
+	}
+	s := float32(scale)
+	ox, oy := float32(offset[0]), float32(offset[1])
+	for _, f := range faces {
+		box, ok := f["box"].([4]float32)
+		if !ok {
+			continue
+		}
+		box[0] = box[0]/s + ox
+		box[1] = box[1]/s + oy
+		box[2] = box[2]/s + ox
+		box[3] = box[3]/s + oy
+		f["box"] = box
+	}
+	return faces, nil
 }
 
 func writeTempImage(data []byte) (string, error) {
